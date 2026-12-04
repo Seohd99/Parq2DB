@@ -1,6 +1,11 @@
+from dataclasses import replace
+
+import pymysql
 import pytest
+from pymysql.connections import MySQLResult
 
 from app.core.db import BatchInsertError
+from app.core.ddl_mysql import generate_mysql_ddl
 from app.core.errors import PBError
 from app.core.load_mysql import _first_failing_row, insert_batch, insert_sql
 from app.core.model import ColumnModel, TableModel
@@ -19,6 +24,41 @@ def id_table(*, quoted=False):
             sql_type_mysql="BIGINT",
         ),),
     )
+
+
+@pytest.fixture
+def percent_table():
+    base = id_table(quoted=True)
+    rate = replace(base.columns[0], name="rate%")
+    label = ColumnModel(
+        original_name="label",
+        original_path="label",
+        name="label`%%",
+        arrow_type=None,
+        logical_type="string",
+        sql_type_mysql="VARCHAR(32)",
+    )
+    return replace(base, name="PB_TEST_RATES`%s", columns=(rate, label))
+
+
+def capture_driver_sql(monkeypatch, *, fail_on=None):
+    connection = pymysql.connect(defer_connect=True)
+    connection.server_status = 0
+    result = MySQLResult(connection)
+    result.affected_rows = 2
+    connection._result = result
+    queries = []
+
+    def query(sql):
+        if not isinstance(sql, str):
+            sql = sql.decode(connection.encoding)
+        queries.append(sql)
+        if fail_on is not None and fail_on in sql:
+            raise pymysql.IntegrityError(1062, "duplicate key")
+
+    monkeypatch.setattr(connection, "query", query)
+    monkeypatch.setattr(connection, "rollback", lambda: queries.append("ROLLBACK"))
+    return connection, queries
 
 
 class FakeCursor:
@@ -111,6 +151,45 @@ def test_mysql_uses_multi_values_executemany_and_escaped_names():
     assert cursor.rows == [(1,), (3,)]
     assert cursor.closed is True
     assert insert_sql(planned).endswith("VALUES (%s)")
+
+
+def test_mysql_executemany_preserves_literal_percent_in_identifiers(monkeypatch, percent_table):
+    connection, queries = capture_driver_sql(monkeypatch)
+
+    assert insert_batch(connection, percent_table, [(1, "25%"), (2, "it's 50%")]) == 2
+    assert queries == [
+        "INSERT INTO `PB_TEST_RATES``%s` (`rate%`, `label``%%`) VALUES (1, '25%'),(2, 'it\\'s 50%')"
+    ]
+
+
+def test_mysql_diagnostic_insert_preserves_literal_percent_in_identifiers(monkeypatch, percent_table):
+    connection, queries = capture_driver_sql(monkeypatch, fail_on="(2, 'duplicate')")
+
+    with pytest.raises(BatchInsertError) as caught:
+        insert_batch(connection, percent_table, [(1, "25%"), (2, "duplicate")])
+
+    assert caught.value.row_offset == 1
+    assert caught.value.driver_code == 1062
+    prefix = "INSERT INTO `PB_TEST_RATES``%s` (`rate%`, `label``%%`) VALUES "
+    assert queries == [
+        prefix + "(1, '25%'),(2, 'duplicate')",
+        "ROLLBACK",
+        "SAVEPOINT PB_DIAGNOSTIC",
+        prefix + "(1, '25%')",
+        "RELEASE SAVEPOINT PB_DIAGNOSTIC",
+        "SAVEPOINT PB_DIAGNOSTIC",
+        prefix + "(2, 'duplicate')",
+        "ROLLBACK TO SAVEPOINT PB_DIAGNOSTIC",
+        "ROLLBACK",
+    ]
+
+
+def test_mysql_ddl_preserves_literal_percent_in_identifiers(percent_table):
+    ddl = generate_mysql_ddl([percent_table])
+
+    assert "CREATE TABLE `PB_TEST_RATES``%s` (" in ddl
+    assert "`rate%` BIGINT" in ddl
+    assert "`label``%%` VARCHAR(32)" in ddl
 
 
 def test_mysql_failed_executemany_finds_table_row_offset_without_driver_text():

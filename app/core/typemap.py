@@ -727,7 +727,7 @@ def _measure_full_lengths_duckdb(
     import duckdb
     from concurrent.futures import ThreadPoolExecutor
 
-    from app.core.duckdb_utils import alias_list, connect_utc, literal_path, source_aliases
+    from app.core.duckdb_utils import PARQUET_SCAN, alias_list, connect_utc, literal_path, source_aliases
 
     metadata = pq.read_metadata(path)
     total_rows = metadata.num_rows
@@ -767,7 +767,7 @@ def _measure_full_lengths_duckdb(
             connection.execute("SET preserve_insertion_order=false")
             _raise_if_scan_cancelled(cancel_event)
             row = connection.execute(
-                f"SELECT {', '.join(expressions)} FROM read_parquet(?) AS src{alias_list(aliases)}",
+                f"SELECT {', '.join(expressions)} FROM {PARQUET_SCAN} AS src{alias_list(aliases)}",
                 [literal_path(path)],
             ).fetchone()
             _raise_if_scan_cancelled(cancel_event)

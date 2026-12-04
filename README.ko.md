@@ -347,6 +347,8 @@ uv는 `parq2db` 명령을 자동으로 제공합니다. pip로 만든 환경에�
 | binary | `RAW(n)` 또는 `BLOB` | `VARBINARY(n)` 또는 `LONGBLOB` | `BYTEA` |
 | list/struct/map, `none` | `CLOB` (선택한 경우 `IS JSON` 검사 추가) | `JSON` | `JSONB` |
 
+Oracle은 `timestamp[ns]`의 소수 초 9자리를 `TIMESTAMP(9)`와 `TIMESTAMP(9) WITH TIME ZONE`에 보존합니다. 해당 타입을 사용하는 기존 테이블에 INSERT할 때도 동일합니다. MySQL과 PostgreSQL은 소수 초의 앞 6자리만 저장하며 DDL 생성 시 정밀도 축소를 경고합니다. 원본에 시간대가 있는 타임스탬프는 UTC로 변환하며, MySQL은 UTC 시각을 시간대 정보가 없는 `DATETIME`에 저장합니다.
+
 문자열·binary 타입 폭은 `sample`, `max`, `lob` 전략으로 정하고, 별도 `length_scan` 옵션은 길이를 재는 범위를 고릅니다. 기본 `full`은 최상위 문자열·binary 집계를 DuckDB(최대 4 스레드, 연결당 메모리 한도 2GB)로 계산하고, 중첩 list·struct·map 리프는 row group 단위 Arrow 배치(1,024행)를 최대 4개 worker로 읽습니다. 문자 수는 Unicode 코드포인트, 바이트 수는 UTF-8 길이로 계산하고 컬럼별 최댓값만 보관하므로 파일 전체를 메모리에 올리지 않습니다. `sample`은 파일 전체에서 고르게 고른 최대 4개 row group의 앞부분, 최대 512행만 측정하고 20% 여유를 둡니다. row group 내부 후반의 긴 값은 표본에서 빠질 수 있습니다.
 
 웹에서 로컬 파일이나 업로드 파일을 선택하면 전체 측정이 백그라운드에서 시작됩니다. 측정 상태는 `GET /api/files/{file_id}/length-scan`으로 확인할 수 있습니다. 완료 전 `full` DDL 요청은 표본 추정 DDL과 진행 상태를 즉시 돌려주고, 측정이 끝나면 화면에서 확정 DDL을 자동으로 다시 불러옵니다. 적재는 작업 안에서 확정 측정이 끝날 때까지 기다리며, 그 측정값으로 화면의 확정 DDL과 같은 테이블 모델을 만듭니다. CLI에서는 동기식으로 측정합니다.
@@ -406,7 +408,7 @@ macOS/Linux (bash):
 
 [GitHub Actions](https://github.com/Seohd99/Parq2DB/actions/workflows/ci.yml)는 `main` push, pull request, 수동 실행에서 동작합니다. Python 3.14와 커밋된 `uv.lock`으로 Windows·Ubuntu 단위 테스트를 실행합니다. 별도 Ubuntu 작업에서는 일회용 PostgreSQL 16.15, MySQL 8.4.11, Oracle Free 23.26.3 서비스 컨테이너를 띄웁니다. Actions는 커밋 SHA, 컨테이너 이미지는 digest로 고정합니다.
 
-각 DB에서 통합 테스트 9개를 실행합니다. 생성·적재·행 수 및 한글·UTC 타임스탬프 왕복, 기본값·계산 컬럼이 있는 기존 테이블 INSERT, JSON·자식 테이블·행 전개 모드, 두 부모 키 방식의 append 정책, 배치 커밋 후 취소, 대소문자가 다른 컬럼 값 보존을 검증합니다. 테스트 테이블은 모두 `PB_TEST_` 접두사를 쓰고 정리합니다. CI에서는 DB 프로필이 없으면 skip 대신 실패하며, 실행별 artifact에서 JUnit 보고서를 내려받을 수 있습니다.
+각 DB에서 통합 테스트 9개를 실행합니다. 테이블 생성·적재·행 수와 한글 및 나노초 타임스탬프 왕복, 기본값·계산 컬럼이 있는 기존 테이블 INSERT, JSON·자식 테이블·행 전개 모드, 두 부모 키 방식의 append 정책, 배치 커밋 후 취소, 대소문자가 다른 컬럼 값 보존을 검증합니다. 테스트 테이블은 모두 `PB_TEST_` 접두사를 쓰고 정리합니다. CI에서는 DB 프로필이 없으면 skip 대신 실패하며, 실행별 artifact에서 JUnit 보고서를 내려받을 수 있습니다.
 
 Oracle 작업은 위 Free 컨테이너 버전을 검증하며 모든 Oracle 12.2/19c 설치 환경의 호환성을 증명하지는 않습니다. 배지를 누르면 실패와 재실행을 포함한 실제 결과를 확인할 수 있습니다.
 

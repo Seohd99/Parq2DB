@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from os import PathLike
 from typing import Any
 
@@ -11,6 +11,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from app.core.errors import PBError
+from app.core.timestamps import is_nanosecond_timestamp
+
+# Read physical columns even when a parent directory is named key=value.
+PARQUET_SCAN = "read_parquet(?, hive_partitioning=false)"
+PARQUET_SCAN_WITH_ROW_NUMBER = "read_parquet(?, hive_partitioning=false, file_row_number=true)"
 
 _GLOB_CHARACTERS = frozenset("*?[]")
 
@@ -73,70 +78,65 @@ def alias_list(aliases: tuple[str, ...]) -> str:
     return "(" + ", ".join(quote_identifier(alias) for alias in aliases) + ")" if aliases else ""
 
 
-def has_wide_decimal(data_type: pa.DataType) -> bool:
-    """Return whether a type contains a decimal that DuckDB cannot represent exactly."""
-    if pa.types.is_decimal(data_type):
-        return data_type.precision > 38
+def _map_leaf_types(data_type: pa.DataType, convert: Callable[[pa.DataType], pa.DataType]) -> pa.DataType:
+    def map_field(field: pa.Field) -> pa.Field:
+        return field.with_type(_map_leaf_types(field.type, convert))
+
     if pa.types.is_struct(data_type):
-        return any(has_wide_decimal(field.type) for field in data_type)
-    if pa.types.is_map(data_type):
-        return has_wide_decimal(data_type.key_type) or has_wide_decimal(data_type.item_type)
-    if pa.types.is_list(data_type) or pa.types.is_large_list(data_type) or pa.types.is_fixed_size_list(data_type):
-        return has_wide_decimal(data_type.value_type)
-    if pa.types.is_dictionary(data_type):
-        return has_wide_decimal(data_type.value_type)
-    return False
-
-
-def _duckdb_compatible_field(field: pa.Field) -> pa.Field:
-    return pa.field(
-        field.name,
-        duckdb_compatible_type(field.type),
-        nullable=field.nullable,
-        metadata=field.metadata,
-    )
-
-
-def duckdb_compatible_type(data_type: pa.DataType) -> pa.DataType:
-    """Replace decimal256 leaves with strings so DuckDB can carry them exactly."""
-    if pa.types.is_decimal(data_type) and data_type.precision > 38:
-        return pa.string()
-    if pa.types.is_struct(data_type):
-        return pa.struct([_duckdb_compatible_field(field) for field in data_type])
+        return pa.struct([map_field(field) for field in data_type])
     if pa.types.is_map(data_type):
         return pa.map_(
-            duckdb_compatible_type(data_type.key_type),
-            duckdb_compatible_type(data_type.item_type),
+            map_field(data_type.key_field),
+            map_field(data_type.item_field),
             keys_sorted=data_type.keys_sorted,
         )
     if pa.types.is_list(data_type):
-        return pa.list_(_duckdb_compatible_field(data_type.value_field))
+        return pa.list_(map_field(data_type.value_field))
     if pa.types.is_large_list(data_type):
-        return pa.large_list(_duckdb_compatible_field(data_type.value_field))
+        return pa.large_list(map_field(data_type.value_field))
     if pa.types.is_fixed_size_list(data_type):
-        return pa.list_(_duckdb_compatible_field(data_type.value_field), data_type.list_size)
+        return pa.list_(map_field(data_type.value_field), data_type.list_size)
     if pa.types.is_dictionary(data_type):
         return pa.dictionary(
             data_type.index_type,
-            duckdb_compatible_type(data_type.value_type),
+            _map_leaf_types(data_type.value_type, convert),
             ordered=data_type.ordered,
         )
+    return convert(data_type)
+
+
+def _duckdb_leaf_type(data_type: pa.DataType) -> pa.DataType:
+    if is_nanosecond_timestamp(data_type) or (pa.types.is_decimal(data_type) and data_type.precision > 38):
+        return pa.string()
     return data_type
 
 
+def _utc_leaf_type(data_type: pa.DataType) -> pa.DataType:
+    if is_nanosecond_timestamp(data_type) and data_type.tz:
+        return pa.timestamp("ns", tz="UTC")
+    return data_type
+
+
+def requires_arrow_batches(schema: pa.Schema) -> bool:
+    """Check for leaves that must be converted before DuckDB reads their values."""
+    return any(_map_leaf_types(field.type, _duckdb_leaf_type) != field.type for field in schema)
+
+
 def duckdb_compatible_batch(batch: pa.RecordBatch) -> pa.RecordBatch:
-    """Return a batch DuckDB can register without narrowing wide decimal values."""
-    if not any(has_wide_decimal(field.type) for field in batch.schema):
+    """Encode wide decimals and nanosecond timestamps as exact text, including inside containers."""
+    fields = [field.with_type(_map_leaf_types(field.type, _duckdb_leaf_type)) for field in batch.schema]
+    if all(field.type == original.type for field, original in zip(fields, batch.schema)):
         return batch
-    schema = pa.schema(
-        [_duckdb_compatible_field(field) for field in batch.schema],
-        metadata=batch.schema.metadata,
-    )
-    arrays = [
-        pc.cast(batch.column(index), field.type, safe=True)
-        for index, field in enumerate(schema)
-    ]
-    return pa.RecordBatch.from_arrays(arrays, schema=schema)
+    arrays = []
+    for array, field in zip(batch.columns, fields):
+        if array.type != field.type:
+            # Retagging the Arrow epoch values is exact and avoids a local timezone database lookup.
+            utc_type = _map_leaf_types(array.type, _utc_leaf_type)
+            if array.type != utc_type:
+                array = pc.cast(array, utc_type)
+            array = pc.cast(array, field.type)
+        arrays.append(array)
+    return pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields, metadata=batch.schema.metadata))
 
 
 def validate_source_schema(schema: pa.Schema) -> None:

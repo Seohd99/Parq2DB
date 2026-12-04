@@ -16,8 +16,10 @@ def insert_sql(table: TableModel) -> str:
     quoted = table.identifier_policy == "quoted"
     name = quote_identifier(table.name, "mysql", quoted)
     columns = ", ".join(quote_identifier(column.name, "mysql", quoted) for column in table.columns)
+    # PyMySQL applies percent formatting to this prefix in both executemany and execute.
+    prefix = f"INSERT INTO {name} ({columns})".replace("%", "%%")
     binds = ", ".join("%s" for _ in table.columns)
-    return f"INSERT INTO {name} ({columns}) VALUES ({binds})"
+    return f"{prefix} VALUES ({binds})"
 
 
 def _first_failing_row(connection: Any, sql: str, rows: Sequence[tuple[Any, ...]]) -> int:

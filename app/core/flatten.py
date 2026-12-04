@@ -13,12 +13,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from app.core.duckdb_utils import (
+    PARQUET_SCAN,
+    PARQUET_SCAN_WITH_ROW_NUMBER,
     alias_list,
     connect_utc,
     duckdb_compatible_batch,
-    has_wide_decimal,
     iter_parquet_columns,
     literal_path,
+    requires_arrow_batches,
     source_aliases,
     validate_source_schema,
 )
@@ -27,6 +29,7 @@ from app.core.errors import PBError, warning
 from app.core.inspect import _json_safe
 from app.core.model import ColumnModel, JoinSpec, SelectItem, SelectPlan, StringLength, TableModel
 from app.core.reserved import ReservedWordProvider, reserved_words
+from app.core.timestamps import is_nanosecond_timestamp
 from app.core.typemap import (
     STRING_SAMPLE_BATCH_SIZE,
     STRING_SAMPLE_MARGIN,
@@ -42,7 +45,7 @@ MAX_IDENTIFIER_CHARS = 64
 POSTGRES_IDENTIFIER_BYTES = 63
 EXPLODE_WARNING_MULTIPLIER = 10
 PARENT_KEY_SAMPLE_ROWS = 256
-WIDE_DECIMAL_BATCH_SIZE = 10_000
+ARROW_BATCH_SIZE = 10_000
 
 
 def _max_identifier_length(dialect: str) -> int:
@@ -199,6 +202,16 @@ def _json_expression(expression: str) -> str:
     return f"CAST(to_json({expression}) AS VARCHAR)"
 
 
+def _select_item(expression: str, column: ColumnModel) -> SelectItem:
+    return SelectItem(
+        expression,
+        column.name,
+        json_value=column.is_json,
+        utc_timestamp=column.logical_type == "timestamp_tz",
+        nanosecond_timestamp=is_nanosecond_timestamp(column.arrow_type),
+    )
+
+
 def _column(
     *,
     original_path: str,
@@ -255,7 +268,7 @@ def _count_formula(expression: str, preserve_empty: bool = False) -> str:
 
 
 def _source_parts(
-    plan: SelectPlan, source: str = "read_parquet(?)", *, projected: bool = False,
+    plan: SelectPlan, source: str, *, projected: bool = False,
 ) -> tuple[str, str]:
     """Return the WITH clause and FROM clause that expose the source as ``src``.
 
@@ -264,9 +277,9 @@ def _source_parts(
     aliases = alias_list(plan.read_aliases if projected else plan.source_columns)
     if not plan.needs_row_id:
         return "", f"FROM {source} AS src{aliases}"
-    if plan.row_id_strategy == "file_row_number" and source == "read_parquet(?)":
+    if plan.row_id_strategy == "file_row_number" and source == PARQUET_SCAN:
         row_id = "file_row_number"
-        source = "read_parquet(?, file_row_number=true)"
+        source = PARQUET_SCAN_WITH_ROW_NUMBER
     else:
         row_id = "row_number() OVER () - 1"
     cte = (
@@ -280,8 +293,8 @@ def _select_sql_from_parts(
     *,
     plan: SelectPlan,
     dialect: str,
+    source: str,
     limit: int | None = None,
-    source: str = "read_parquet(?)",
     projected: bool = False,
 ) -> str:
     selections = plan.selections
@@ -292,9 +305,12 @@ def _select_sql_from_parts(
     rendered: list[str] = []
     for item in selections:
         expression = _json_expression(item.expression) if item.json_value else item.expression
-        if item.timestamp_text and not item.json_value:
+        if not item.json_value and (item.utc_timestamp or item.nanosecond_timestamp):
             if dialect == "mysql" and item.utc_timestamp:
-                expression = f"CAST(timezone('UTC', {expression}) AS VARCHAR)"
+                if item.nanosecond_timestamp and source != PARQUET_SCAN:
+                    expression = f"rtrim({expression}, 'Z')"
+                else:
+                    expression = f"CAST(timezone('UTC', {expression}) AS VARCHAR)"
             else:
                 expression = f"CAST({expression} AS VARCHAR)"
         rendered.append(f"{expression} AS {_quote(item.name)}")
@@ -320,12 +336,12 @@ def build_select_sql(
     dialect: str = "oracle",
     limit: int | None = None,
     offset: int = 0,
-    source: str = "read_parquet(?)",
+    source: str = PARQUET_SCAN,
     projected: bool = False,
 ) -> str:
     """Return the SELECT SQL for a table, with path parameters to bind.
 
-    ``source`` replaces ``read_parquet(?)``, for example with a registered Arrow batch.
+    ``source`` can override the default file scan with a registered Arrow batch.
     Set ``projected`` when that source holds only the plan's ``read_columns``.
     """
     if table.select_plan is None:
@@ -350,7 +366,7 @@ def build_count_sql(table: TableModel) -> tuple[str, list[str]]:
 def build_expected_count_sql(
     table: TableModel,
     *,
-    source: str = "read_parquet(?)",
+    source: str = PARQUET_SCAN,
     projected: bool = False,
 ) -> str | None:
     """Return SQL to count expected rows from array lengths or the explode formula."""
@@ -382,11 +398,11 @@ def query_table_preview(
     try:
         with pq.ParquetFile(path) as parquet:
             schema = parquet.schema_arrow
-        wide_decimal = any(has_wide_decimal(field.type) for field in schema)
+        use_arrow = requires_arrow_batches(schema)
     except Exception as exc:
         raise PBError("E_PARQUET_INVALID") from exc
-    if wide_decimal:
-        return _query_wide_decimal_preview(path, table, dialect=dialect, offset=offset, limit=limit)
+    if use_arrow:
+        return _query_arrow_preview(path, table, dialect=dialect, offset=offset, limit=limit)
     sql = build_select_sql(table, dialect=dialect, limit=limit, offset=offset)
     params: list[Any] = [literal_path(path), limit, offset]
     count_sql, _ = build_count_sql(table)
@@ -431,7 +447,7 @@ def query_table_preview(
     }
 
 
-def _query_wide_decimal_preview(
+def _query_arrow_preview(
     path: Path,
     table: TableModel,
     *,
@@ -439,11 +455,11 @@ def _query_wide_decimal_preview(
     offset: int,
     limit: int,
 ) -> dict[str, Any]:
-    """Run flattening over bounded Arrow batches when DuckDB cannot hold decimal256."""
+    """Run flattening over bounded Arrow batches when native DuckDB types would lose precision."""
     plan = table.select_plan
     if plan is None:
         raise ValueError(f"table {table.name} has no select plan")
-    batch_name = "__parq2db_wide_decimal_preview"
+    batch_name = "__parq2db_arrow_preview"
     read_columns = list(plan.read_columns)
     query = build_select_sql(
         table, dialect=dialect, source=f'"{batch_name}"', projected=bool(read_columns),
@@ -468,7 +484,7 @@ def _query_wide_decimal_preview(
             batches = iter_parquet_columns(
                 parquet,
                 read_columns or None,
-                batch_size=WIDE_DECIMAL_BATCH_SIZE,
+                batch_size=ARROW_BATCH_SIZE,
                 use_threads=False,
             )
             for source_batch in batches:
@@ -477,7 +493,7 @@ def _query_wide_decimal_preview(
                     connection.register(batch_name, pa.Table.from_batches([compatible_batch]))
                     if expected_sql:
                         expected_rows += int(connection.execute(expected_sql).fetchone()[0])
-                    reader = connection.sql(query).to_arrow_reader(WIDE_DECIMAL_BATCH_SIZE)
+                    reader = connection.sql(query).to_arrow_reader(ARROW_BATCH_SIZE)
                     try:
                         for output_batch in reader:
                             output_start = actual_rows
@@ -526,7 +542,9 @@ def _query_wide_decimal_preview(
     }
 
 
-def sample_parent_key_duplicates(path: Path, column: str, *, sample_rows: int = PARENT_KEY_SAMPLE_ROWS) -> bool:
+def sample_parent_key_duplicates(
+    path: Path, column: str, *, dialect: str = "oracle", sample_rows: int = PARENT_KEY_SAMPLE_ROWS,
+) -> bool:
     """Sample the selected key column evenly across the file to check for duplicates."""
     with pq.ParquetFile(path) as parquet:
         metadata = parquet.metadata
@@ -538,7 +556,7 @@ def sample_parent_key_duplicates(path: Path, column: str, *, sample_rows: int = 
         for index in range(metadata.num_row_groups):
             start_by_group.append(cumulative)
             cumulative += metadata.row_group(index).num_rows
-        sampled: list[int] = []
+        sampled: list[Any] = []
         for index, start in enumerate(start_by_group):
             end = start + metadata.row_group(index).num_rows
             if any(start <= position < end for position in positions):
@@ -550,7 +568,14 @@ def sample_parent_key_duplicates(path: Path, column: str, *, sample_rows: int = 
                     for position in positions:
                         local = position - start
                         if batch_offset <= local < batch_end:
-                            sampled.append(batch.column(0)[local - batch_offset].as_py())
+                            scalar = batch.column(0)[local - batch_offset]
+                            if isinstance(scalar, pa.TimestampScalar) and scalar.is_valid:
+                                value = scalar.value
+                                if dialect != "oracle" and is_nanosecond_timestamp(scalar.type):
+                                    value //= 1_000
+                            else:
+                                value = scalar.as_py()
+                            sampled.append(value)
                     batch_offset = batch_end
         values = sampled
         try:
@@ -736,13 +761,7 @@ def plan_tables(
             extra_warnings=warnings,
         )
         output.append(column)
-        selections.append(SelectItem(
-            expression,
-            final_name,
-            json_value=is_json,
-            utc_timestamp=column.logical_type == "timestamp_tz",
-            timestamp_text=column.logical_type == "timestamp_tz",
-        ))
+        selections.append(_select_item(expression, column))
         return column
 
     # Populate parent-table columns and recursively build list/map plans in parent-first order.
@@ -800,12 +819,7 @@ def plan_tables(
             child_allocator.reserve(key_column.name)
         for key_column, key_expression in parent_keys:
             child_columns.append(key_column)
-            selections.append(SelectItem(
-                key_expression,
-                key_column.name,
-                utc_timestamp=key_column.logical_type == "timestamp_tz",
-                timestamp_text=key_column.logical_type == "timestamp_tz",
-            ))
+            selections.append(_select_item(key_expression, key_column))
 
         ordinal_column: ColumnModel | None = None
         if kind == "list":
@@ -1057,12 +1071,7 @@ def plan_tables(
             kind = container_kind(field.type)
             if key_field is not None and field.name == key_field.name and not root_key_added:
                 root_columns.append(root_key)
-                root_selections.append(SelectItem(
-                    root_key_expression,
-                    root_key.name,
-                    utc_timestamp=root_key.logical_type == "timestamp_tz",
-                    timestamp_text=root_key.logical_type == "timestamp_tz",
-                ))
+                root_selections.append(_select_item(root_key_expression, root_key))
                 root_key_added = True
                 continue
             if kind in {"list", "map"}:
@@ -1085,12 +1094,7 @@ def plan_tables(
                 )
         if key_field is None:
             root_columns.insert(0, root_key)
-            root_selections.insert(0, SelectItem(
-                root_key_expression,
-                root_key.name,
-                utc_timestamp=root_key.logical_type == "timestamp_tz",
-                timestamp_text=root_key.logical_type == "timestamp_tz",
-            ))
+            root_selections.insert(0, _select_item(root_key_expression, root_key))
         # Normalize the relationship list to remove ordering differences and duplicates.
         root_child_names = [t.name for t in tables if t.parent_table == table_name]
     else:  # explode

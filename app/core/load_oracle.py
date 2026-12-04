@@ -9,7 +9,13 @@ import oracledb
 
 from app.core.db import BatchInsertError, driver_code, reported_rows
 from app.core.dialects import quote_identifier
-from app.core.model import TableModel
+from app.core.model import ColumnModel, TableModel
+from app.core.timestamps import is_nanosecond_timestamp
+
+
+def uses_timestamp_text(column: ColumnModel) -> bool:
+    """Check if Oracle needs a server-side conversion for a nanosecond timestamp bind."""
+    return is_nanosecond_timestamp(column.arrow_type) and (column.sql_type_oracle or "").upper().startswith("TIMESTAMP")
 
 
 def insert_sql(table: TableModel) -> str:
@@ -17,8 +23,15 @@ def insert_sql(table: TableModel) -> str:
     quoted = table.identifier_policy == "quoted"
     name = quote_identifier(table.name, "oracle", quoted)
     columns = ", ".join(quote_identifier(column.name, "oracle", quoted) for column in table.columns)
-    binds = ", ".join(f":{index}" for index in range(1, len(table.columns) + 1))
-    return f"INSERT INTO {name} ({columns}) VALUES ({binds})"
+    binds = []
+    for index, column in enumerate(table.columns, start=1):
+        bind = f":{index}"
+        if uses_timestamp_text(column):
+            bind = f"TO_TIMESTAMP({bind}, 'YYYY-MM-DD HH24:MI:SS.FF9')"
+            if column.logical_type == "timestamp_tz":
+                bind = f"FROM_TZ({bind}, '+00:00')"
+        binds.append(bind)
+    return f"INSERT INTO {name} ({columns}) VALUES ({', '.join(binds)})"
 
 
 def _input_sizes(table: TableModel) -> list[Any]:
@@ -29,6 +42,8 @@ def _input_sizes(table: TableModel) -> list[Any]:
             values.append(oracledb.DB_TYPE_BLOB)
         elif "CLOB" in sql_type or column.is_json:
             values.append(oracledb.DB_TYPE_CLOB)
+        elif uses_timestamp_text(column):
+            values.append(oracledb.DB_TYPE_VARCHAR)
         elif column.logical_type == "timestamp_tz":
             values.append(oracledb.DB_TYPE_TIMESTAMP_TZ)
         else:

@@ -51,7 +51,7 @@ class SelectItem:
     name: str
     json_value: bool = False
     utc_timestamp: bool = False
-    timestamp_text: bool = False
+    nanosecond_timestamp: bool = False
 
 
 @dataclass(frozen=True)

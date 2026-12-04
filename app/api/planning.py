@@ -130,7 +130,7 @@ def build_models(
         )
     key_unique: bool | None = None
     if options.mode == "child" and options.parent_key:
-        key_unique = not sample_parent_key_duplicates(selected.path, options.parent_key)
+        key_unique = not sample_parent_key_duplicates(selected.path, options.parent_key, dialect=options.dialect)
 
     table_name = options.table_name or default_table_name(selected.display_name, options.dialect)
     reserved_provider, reserved_warnings = reserved_result or oracle_reserved_provider(request, options.dialect)

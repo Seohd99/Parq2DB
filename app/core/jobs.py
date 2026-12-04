@@ -29,9 +29,9 @@ from app.core.db import (
 from app.core.duckdb_utils import (
     connect_utc,
     duckdb_compatible_batch,
-    has_wide_decimal,
     iter_parquet_columns,
     literal_path,
+    requires_arrow_batches,
 )
 from app.core.ddl_mysql import generate_mysql_ddl
 from app.core.ddl_oracle import generate_oracle_ddl
@@ -39,11 +39,12 @@ from app.core.ddl_postgres import generate_postgres_ddl
 from app.core.dialects import quote_identifier
 from app.core.errors import PBError
 from app.core.flatten import (
-    WIDE_DECIMAL_BATCH_SIZE,
+    ARROW_BATCH_SIZE,
     build_expected_count_sql,
     build_select_sql,
 )
 from app.core.model import ColumnModel, TableModel
+from app.core.timestamps import is_nanosecond_timestamp, nanosecond_timestamp_text
 
 LoadProgress = Callable[[str, int, int | None], None]
 LoadPreparation = Callable[
@@ -221,7 +222,7 @@ def _expected_rows(path: Path, table: TableModel, source_rows: int) -> int:
     try:
         with pq.ParquetFile(path) as parquet:
             schema = parquet.schema_arrow
-            if any(has_wide_decimal(field.type) for field in schema):
+            if requires_arrow_batches(schema):
                 batch_name = "__parq2db_expected_batch"
                 plan = table.select_plan
                 read_columns = list(plan.read_columns) if plan else []
@@ -234,7 +235,7 @@ def _expected_rows(path: Path, table: TableModel, source_rows: int) -> int:
                 for source_batch in iter_parquet_columns(
                     parquet,
                     read_columns or None,
-                    batch_size=WIDE_DECIMAL_BATCH_SIZE,
+                    batch_size=ARROW_BATCH_SIZE,
                     use_threads=False,
                 ):
                     compatible_batch = duckdb_compatible_batch(source_batch)
@@ -295,10 +296,15 @@ def _json_has_nul(value: str) -> bool:
 
 def convert_value(value: Any, column: ColumnModel, dialect: str) -> Any:
     """Convert a DuckDB Arrow scalar to the target driver's bind value."""
+    if isinstance(value, pa.TimestampScalar) and is_nanosecond_timestamp(value.type):
+        value = nanosecond_timestamp_text(value.value, utc=bool(value.type.tz)) if value.is_valid else None
+    elif hasattr(value, "as_py"):
+        value = value.as_py()
     if value is None:
         return None
-    if hasattr(value, "as_py"):
-        value = value.as_py()
+    if dialect == "oracle" and load_oracle.uses_timestamp_text(column):
+        # The bind's explicit format mask reads nine digits. FROM_TZ adds UTC in SQL.
+        return value.removesuffix("Z")
     logical = column.logical_type
     if logical == "bool":
         return bool(value) if dialect == "postgres" else (1 if bool(value) else 0)
@@ -446,14 +452,14 @@ def _stream_batches(path: Path, table: TableModel, dialect: str, batch_size: int
     try:
         with pq.ParquetFile(path) as metadata_file:
             schema = metadata_file.schema_arrow
-            wide_decimal = any(has_wide_decimal(field.type) for field in schema)
+            use_arrow = requires_arrow_batches(schema)
     except Exception:
         raise PBError("E_PARQUET_INVALID") from None
-    if wide_decimal:
+    if use_arrow:
         plan = table.select_plan
         if plan is None:
             raise ValueError(f"table {table.name} has no select plan")
-        batch_name = "__parq2db_wide_decimal_load"
+        batch_name = "__parq2db_arrow_load"
         read_columns = list(plan.read_columns)
         query = build_select_sql(
             table, dialect=dialect, source=f'"{batch_name}"', projected=bool(read_columns),

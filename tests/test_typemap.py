@@ -250,7 +250,8 @@ def test_sampling_stops_after_last_window_batch(tmp_path: Path, monkeypatch):
 def test_full_length_scan_finds_late_value_that_sample_misses_and_builds_wider_ddl(tmp_path: Path):
     from app.core.flatten import plan_tables
 
-    path = tmp_path / "late-full-only.parquet"
+    path = tmp_path / "comment=partition" / "late-full-only.parquet"
+    path.parent.mkdir()
     values = ["x"] * 110_000
     values[-1] = "z" * 2000
     pq.write_table(pa.table({"comment": pa.array(values)}), path, row_group_size=500)
@@ -316,7 +317,7 @@ def test_full_measurement_uses_duckdb_projection_and_cache(tmp_path: Path, monke
     # Columns are read by positional alias: "id" is __pb_src_0, "comment" is __pb_src_1.
     assert 'max(length("__pb_src_1"))' in query
     assert "max(length(\"__pb_src_0\"))" not in query and "octet_length(\"__pb_src_0\")" not in query
-    assert "read_parquet(?)" in query
+    assert "read_parquet(?, hive_partitioning=false)" in query
     assert parameters == [str(path)]
     cached = measure_string_lengths(path, schema, length_scan="full")
     assert cached == measured

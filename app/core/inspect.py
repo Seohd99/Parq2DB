@@ -16,15 +16,17 @@ import pyarrow.parquet as pq
 
 from app.core.errors import PBError
 from app.core.duckdb_utils import (
+    PARQUET_SCAN,
     alias_list,
     connect_utc,
     duckdb_compatible_batch,
-    has_wide_decimal,
     literal_path,
     quote_identifier,
+    requires_arrow_batches,
     source_aliases,
     validate_source_schema,
 )
+from app.core.timestamps import is_nanosecond_timestamp, nanosecond_timestamp_text
 from app.core.typemap import container_kind
 
 MAX_PAGE_SIZE = 200
@@ -113,14 +115,15 @@ def _json_safe(value: Any) -> Any:
 
 def _stat_value(stats: Any, name: str, data_type: pa.DataType | None) -> Any:
     """Convert the raw epoch to UTC if a statistics accessor requires a timezone database."""
+    if is_nanosecond_timestamp(data_type):
+        return nanosecond_timestamp_text(getattr(stats, f"{name}_raw"), utc=bool(data_type.tz))
     try:
         return getattr(stats, name)
     except Exception:
         raw = getattr(stats, f"{name}_raw")
         if data_type is not None and pa.types.is_timestamp(data_type) and isinstance(raw, int):
-            unit_micros = {"s": 1_000_000, "ms": 1_000, "us": 1, "ns": 0}[data_type.unit]
-            epoch_micros = raw // 1_000 if data_type.unit == "ns" else raw * unit_micros
-            value = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=epoch_micros)
+            unit_micros = {"s": 1_000_000, "ms": 1_000, "us": 1}[data_type.unit]
+            value = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=raw * unit_micros)
             return value.isoformat().replace("+00:00", "Z")
         return raw
 
@@ -212,16 +215,7 @@ def _inspect_parquet_handle(path: Path, parquet: pq.ParquetFile) -> dict[str, An
     }
 
 
-def preview_parquet(path: Path, offset: int = 0, limit: int = DEFAULT_PAGE_SIZE) -> dict[str, Any]:
-    """Use DuckDB read_parquet to fetch only the requested page."""
-    if offset < 0 or limit < 1 or limit > MAX_PAGE_SIZE:
-        raise PBError("E_BAD_REQUEST", fields=["offset" if offset < 0 else "limit"])
-    with _parquet_file(path) as parquet:
-        schema = parquet.schema_arrow
-        total_rows = parquet.metadata.num_rows
-    validate_source_schema(schema)
-    if any(has_wide_decimal(field.type) for field in schema):
-        return _preview_wide_decimals(path, schema, total_rows, offset, limit)
+def _preview_projections(schema: pa.Schema) -> tuple[tuple[str, ...], list[str], set[str]]:
     json_columns: set[str] = set()
     projections: list[str] = []
     aliases = source_aliases(len(schema))
@@ -236,11 +230,25 @@ def preview_parquet(path: Path, offset: int = 0, limit: int = DEFAULT_PAGE_SIZE)
             projections.append(f"CAST({source} AS VARCHAR) AS {quoted}")
         else:
             projections.append(f"{source} AS {quoted}")
+    return aliases, projections, json_columns
+
+
+def preview_parquet(path: Path, offset: int = 0, limit: int = DEFAULT_PAGE_SIZE) -> dict[str, Any]:
+    """Fetch the requested page, with Arrow batches for types DuckDB would narrow."""
+    if offset < 0 or limit < 1 or limit > MAX_PAGE_SIZE:
+        raise PBError("E_BAD_REQUEST", fields=["offset" if offset < 0 else "limit"])
+    with _parquet_file(path) as parquet:
+        schema = parquet.schema_arrow
+        total_rows = parquet.metadata.num_rows
+    validate_source_schema(schema)
+    if requires_arrow_batches(schema):
+        return _preview_arrow(path, schema, total_rows, offset, limit)
+    aliases, projections, json_columns = _preview_projections(schema)
     try:
         connection = connect_utc()
         try:
             cursor = connection.execute(
-                f"SELECT {', '.join(projections)} FROM read_parquet(?) AS src{alias_list(aliases)} "
+                f"SELECT {', '.join(projections)} FROM {PARQUET_SCAN} AS src{alias_list(aliases)} "
                 "LIMIT ? OFFSET ?",
                 [literal_path(path), limit, offset],
             )
@@ -271,28 +279,16 @@ def preview_parquet(path: Path, offset: int = 0, limit: int = DEFAULT_PAGE_SIZE)
     }
 
 
-def _preview_wide_decimals(
+def _preview_arrow(
     path: Path,
     schema: pa.Schema,
     total_rows: int,
     offset: int,
     limit: int,
 ) -> dict[str, Any]:
-    """Preview wide-decimal files through bounded, decimal256-safe Arrow batches."""
-    json_columns: set[str] = set()
-    projections: list[str] = []
-    aliases = source_aliases(len(schema))
-    for field, alias in zip(schema, aliases):
-        source = f"src.{quote_identifier(alias)}"
-        quoted = quote_identifier(field.name)
-        if container_kind(field.type) is not None:
-            projections.append(f"CAST(to_json({source}) AS VARCHAR) AS {quoted}")
-            json_columns.add(field.name)
-        elif pa.types.is_timestamp(field.type) and field.type.tz is not None:
-            projections.append(f"CAST({source} AS VARCHAR) AS {quoted}")
-        else:
-            projections.append(f"{source} AS {quoted}")
-    batch_name = "__parq2db_wide_decimal_inspect"
+    """Preview exact timestamps and wide decimals through bounded Arrow batches."""
+    aliases, projections, json_columns = _preview_projections(schema)
+    batch_name = "__parq2db_arrow_inspect"
     query = f"SELECT {', '.join(projections)} FROM \"{batch_name}\" AS src{alias_list(aliases)}"
     rows: list[dict[str, Any]] = []
     remaining_skip = offset
